@@ -442,9 +442,9 @@ class FilenameGenerator:
 
 
     def hasprompt(self, *args):
-        lower = self.prompt.lower()
         if self.p is None or self.prompt is None:
             return None
+        lower = self.prompt.lower()
         outres = ""
         for arg in args:
             if arg != "":
