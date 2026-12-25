@@ -55,6 +55,34 @@ def setUpscalers(req: dict):
     return reqDict
 
 
+def _is_global_ip(ip_addr):
+    """Returns True only if the address, and any IPv4 address embedded in it, is global.
+
+    Transition addresses such as NAT64 (64:ff9b::/96, 64:ff9b:1::/48),
+    IPv4-mapped/compatible and 6to4/Teredo forms can embed a non-global IPv4
+    address while ipaddress still reports the outer IPv6 address as global,
+    so the embedded address has to be checked as well.
+    """
+
+    if not ip_addr.is_global:
+        return False
+
+    if isinstance(ip_addr, ipaddress.IPv6Address):
+        embedded = [ip_addr.ipv4_mapped, ip_addr.sixtofour]
+        if ip_addr.teredo is not None:
+            embedded.append(ip_addr.teredo[1])
+        value = int(ip_addr)
+        # ::ffff:0:0/96, ::/96, 64:ff9b::/96 and 64:ff9b:1::/48 embed the
+        # IPv4 address in the low 32 bits.
+        if value >> 32 in (0xffff0000, 0x00000000) or value >> 80 in (0x64ff9b0000, 0x64ff9b0001):
+            embedded.append(ipaddress.IPv4Address(value & 0xffffffff))
+        for embedded_ip in embedded:
+            if embedded_ip is not None and not embedded_ip.is_global:
+                return False
+
+    return True
+
+
 def verify_url(url):
     """Returns True if the url refers to a global resource."""
 
@@ -62,16 +90,40 @@ def verify_url(url):
     from urllib.parse import urlparse
     try:
         parsed_url = urlparse(url)
-        domain_name = parsed_url.netloc
-        host = socket.gethostbyname_ex(domain_name)
-        for ip in host[2]:
-            ip_addr = ipaddress.ip_address(ip)
-            if not ip_addr.is_global:
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+            return False
+        port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+        # getaddrinfo returns both A and AAAA records; every resolved address
+        # must be global, since the actual connection may use any of them.
+        infos = socket.getaddrinfo(parsed_url.hostname, port, type=socket.SOCK_STREAM)
+        if not infos:
+            return False
+        for info in infos:
+            ip_addr = ipaddress.ip_address(info[4][0].split("%")[0])
+            if not _is_global_ip(ip_addr):
                 return False
     except Exception:
         return False
 
     return True
+
+
+def _get_url(url, headers):
+    """GET a url, re-validating every redirect target before following it."""
+
+    from urllib.parse import urljoin, urlparse
+
+    for _ in range(10):
+        response = requests.get(url, timeout=30, headers=headers, allow_redirects=False)
+        if response.status_code not in (301, 302, 303, 307, 308) or not response.headers.get("Location"):
+            return response
+        url = urljoin(url, response.headers["Location"])
+        if urlparse(url).scheme not in ("http", "https"):
+            raise HTTPException(status_code=500, detail="Request to local resource not allowed")
+        if opts.api_forbid_local_requests and not verify_url(url):
+            raise HTTPException(status_code=500, detail="Request to local resource not allowed")
+
+    raise HTTPException(status_code=500, detail="Too many redirects")
 
 
 def decode_base64_to_image(encoding):
@@ -83,7 +135,7 @@ def decode_base64_to_image(encoding):
             raise HTTPException(status_code=500, detail="Request to local resource not allowed")
 
         headers = {'user-agent': opts.api_useragent} if opts.api_useragent else {}
-        response = requests.get(encoding, timeout=30, headers=headers)
+        response = _get_url(encoding, headers)
         try:
             image = images.read(BytesIO(response.content))
             return image
